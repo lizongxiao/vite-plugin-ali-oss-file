@@ -1,0 +1,157 @@
+import color from 'picocolors'
+import { globSync } from 'tinyglobby'
+import path from 'path'
+import OSS from 'ali-oss'
+import { URL } from 'node:url'
+import pLimit from 'p-limit'
+import { normalizePath } from 'vite'
+
+const retry = async (fn, time) => {
+  while (true) {
+    try {
+      await fn()
+      break
+    } catch (error) {
+
+      if (time > 0) {
+        time -= 1
+        console.error(color.red(error))
+        await new Promise(resolve => setTimeout(resolve, 500))
+        console.log('')
+        console.log('')
+        console.log(`[vite-plugin-ali-oss] retry upload after 0.5s, ${time} times left`)
+        console.log('')
+      } else {
+        throw new Error(error)
+      }
+    }
+  }
+}
+
+export default function vitePluginAliOss (options) {
+  let baseConfig = '/'
+  let buildConfig = {}
+  const limit = pLimit(Math.min(10, options.concurrency || 5))
+  Reflect.deleteProperty(options, 'concurrency')
+
+  if (options.enabled !== void 0 && !options.enabled) {
+    return
+  }
+
+  return {
+    name: 'vite-plugin-ali-oss',
+    enforce: 'post',
+    apply: 'build',
+    configResolved (config) {
+      baseConfig = config.base
+      buildConfig = config.build
+    },
+
+    closeBundle: {
+      sequential: true,
+      order: 'post',
+      async handler () {
+        if (!/^http/i.test(baseConfig)) {
+          throw Error('[vite-plugin-ali-oss] base must be a url')
+        }
+
+        const outDirPath = normalizePath(path.resolve(normalizePath(buildConfig.outDir)))
+
+        const {pathname: ossBasePath, origin: ossOrigin} = new URL(baseConfig)
+
+        const createOssOption = Object.assign({}, options)
+        const dropKeys = ['overwrite', 'ignore', 'headers', 'test', 'enabled', 'retry']
+
+        dropKeys.forEach(key => {
+          Reflect.deleteProperty(createOssOption, key)
+        })
+
+        const client = new OSS(createOssOption)
+        const ssrClient = buildConfig.ssrManifest
+        const ssrServer = buildConfig.ssr
+
+        const files = globSync(
+          outDirPath + '/**/*',
+          {
+            absolute: true,
+            dot: true,
+            ignore:
+              // custom ignore
+              options.ignore !== undefined ? options.ignore :
+              // ssr client ignore
+              ssrClient ? ['**/ssr-manifest.json', '**/*.html'] :
+              // ssr server ignore
+              ssrServer ? ['**'] :
+              // default ignore
+              '**/*.html'
+          }
+        )
+
+
+        console.log('')
+        console.log('ali oss upload start' + (ssrClient ? ' (ssr client)' : ssrServer ? ' (ssr server)' : ''))
+        console.log('')
+
+        const startTime = new Date().getTime()
+        const tasks = []
+        for (const fileFullPath of files) {
+          const filePath = normalizePath(fileFullPath).split(outDirPath)[1] // eg: '/assets/vendor.bfb92b77.js'
+
+          const ossFilePath = ossBasePath.replace(/\/$/, '') + filePath // eg: '/base/assets/vendor.bfb92b77.js'
+
+          const completePath = ossOrigin + ossFilePath // eg: 'https://cdn.tesoon.com/zhbk/dev-test/assets/vendor.bfb92b77.js'
+
+          const output = `${buildConfig.outDir + filePath} => ${color.green(completePath)}`
+
+          if (options.test) {
+            console.log(`test upload path: ${output}`)
+            continue
+          }
+          const task = async () => {
+            if (options.overwrite) {
+              await retry(async () => {
+                await client.put(
+                  ossFilePath,
+                  fileFullPath,
+                  {
+                    headers: options.headers || {}
+                  }
+                )
+                console.log(`upload complete: ${output}`)
+              }, Number(options.retry || 0))
+
+            } else {
+              try {
+                await client.head(ossFilePath);
+                console.log(`${color.gray('files exists')}: ${output}`)
+
+              } catch (error) {
+                await retry(async () => {
+                  await client.put(
+                    ossFilePath,
+                    fileFullPath,
+                    {
+                      headers: Object.assign(options.headers || {}, { 'x-oss-forbid-overwrite': true })
+                    }
+                  )
+                  console.log(`upload complete: ${output}`)
+                }, Number(options.retry || 0))
+              }
+            }
+          }
+
+          tasks.push(task)
+        }
+
+        await Promise.all(tasks.map(limit))
+
+        const duration = (new Date().getTime() - startTime) / 1000
+
+        console.log('')
+        console.log(`ali oss upload complete ^_^, cost ${duration.toFixed(2)}s`)
+        console.log('')
+      }
+    }
+  }
+}
+
